@@ -3,7 +3,7 @@
  *
  * Roda dentro do container dos relatórios (que já tem o token do Ghostfolio e a simulação salva),
  * por stdio (mcp-stdio.ts, `docker exec -i ghostfolio-relatorios node mcp.js`) ou por HTTPS em
- * /mcp (main.ts). Não altera a simulação salva. No Ghostfolio, só registra atividades em contas
+ * /mcp (main.ts). Salva a simulação (salvar_simulacao). No Ghostfolio, só registra atividades em contas
  * manuais (fora da B3) pelas ferramentas ghostfolio_* (mcp-ativ.ts). Escreve nas metas do ano
  * (plano.json) e, pelas ferramentas fin_* (mcp-fin.ts), opera as finanças pessoais no Firefly III:
  * lançamentos, importação de extratos, regras de categoria, previstos e metas por categoria.
@@ -283,6 +283,64 @@ server.registerTool(
     };
     const res = simulate(positions, params, await quotesFor(Object.values(params.assetPlans).flatMap((p) => p.extra ?? []), r));
     const lines = [`Para investir: ${brl(res.available + res.fromRebalanceSells)} · patrimônio depois ${brl(res.totalAfter)} · sobra ${brl(res.leftover)}`, ""];
+    for (const c of res.categories) {
+      lines.push(`**${c.name}** — meta ${pct(c.target)}, hoje ${pct(res.totalBefore ? c.current / res.totalBefore : 0)} → depois ${pct(res.totalAfter ? c.final / res.totalAfter : 0)}${c.buy > 0.5 ? ` · comprar ${brl(c.buy)}` : ""}${c.sell > 0.5 ? ` · vender ${brl(c.sell)}` : ""}${c.buy <= 0.5 && c.sell <= 0.5 ? ` · ${STATUS[c.status]}` : ""}`);
+      for (const a of c.assets.filter((x) => x.buy > 0.5 || x.sell > 0.5)) {
+        const q = a.quantity == null ? "" : ` (${Math.abs(a.quantity).toLocaleString("pt-BR", { maximumFractionDigits: a.whole ? 0 : 4 })} cotas)`;
+        lines.push(`  - ${a.ticker}: ${a.sell > 0.5 ? `vender ${brl(a.sell)}` : `comprar ${brl(a.buy)}`}${q}`);
+      }
+    }
+    return text(lines.join("\n"));
+  },
+);
+
+server.registerTool(
+  "salvar_simulacao",
+  {
+    title: "Salvar simulação",
+    description:
+      "Salva a simulação da aba Carteira → Simulação dos relatórios (a mesma que aparece no Resumo), com o resultado já calculado. " +
+      "Só os campos informados mudam; os outros ficam como estão. 'vender' e 'compras' substituem as listas inteiras (lista vazia limpa). " +
+      "Compras são boletas por valor em R$ ou por quantidade; ticker novo (fora da carteira) é cotado automaticamente. " +
+      "Confirme com o usuário o que vai ser salvo antes de chamar.",
+    inputSchema: {
+      aporte: z.number().min(0).optional().describe("Valor novo em R$"),
+      metas: z.record(z.string(), z.number().min(0)).optional().describe("Metas por categoria em %"),
+      vender: z.array(z.object({ ticker: z.string(), modo: z.enum(["tudo", "quantidade", "valor"]), valor: z.number().optional() })).optional(),
+      compras: z.array(z.object({ ticker: z.string(), modo: z.enum(["valor", "quantidade"]), valor: z.number().positive() })).optional(),
+      distribuir_sobra: z.boolean().optional().describe("Distribuir automaticamente o dinheiro que sobrar das boletas (padrão: o que estiver salvo)"),
+      rebalancear_vendendo: z.boolean().optional().describe("Vender o que estiver acima da meta"),
+    },
+  },
+  async ({ aporte, metas, vender, compras, distribuir_sobra, rebalancear_vendendo }) => {
+    const r = await getReport();
+    const positions = positionsOf(r);
+    const base = (await savedSimulation(r)) ?? defaultParams(positions);
+    const params: SimulationParams = {
+      ...base,
+      version: 1,
+      ...(metas ? { targets: metas } : {}),
+      ...(aporte !== undefined ? { contribution: aporte } : {}),
+      ...(vender ? { sales: vender.map((v) => ({ ticker: v.ticker.toUpperCase(), mode: v.modo === "tudo" ? ("all" as const) : v.modo === "quantidade" ? ("qty" as const) : ("value" as const), amount: v.valor })) } : {}),
+      ...(compras ? { buys: compras.map((c) => ({ ticker: c.ticker.toUpperCase(), mode: c.modo === "quantidade" ? ("qty" as const) : ("value" as const), amount: c.valor })) } : {}),
+      ...(distribuir_sobra !== undefined ? { autoAllocate: distribuir_sobra } : {}),
+      ...(rebalancear_vendendo !== undefined ? { allowSells: rebalancear_vendendo } : {}),
+    };
+    const quotes = await quotesFor([...(params.buys ?? []).map((b) => b.ticker), ...Object.values(params.assetPlans).flatMap((p) => p.extra ?? [])], r);
+    const missing = (params.buys ?? []).filter((b) => !positions.some((p) => p.ticker === b.ticker) && !quotes[b.ticker]).map((b) => b.ticker);
+    if (missing.length) return text(`Não salvei: sem cotação para ${missing.join(", ")}. Confira o ticker.`);
+    const file = path.join(await ownerDir(), "simulacao.json");
+    const { updatedAt: _old, ...clean } = params;
+    void _old;
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ ...clean, updatedAt: new Date().toISOString() }, null, 2));
+    fs.renameSync(tmp, file);
+    const res = simulate(positions, params, quotes);
+    const lines = [
+      `Simulação salva. Aporte ${brl(params.contribution)} · vendas: ${params.sales.map((x) => `${x.ticker} (${x.mode === "all" ? "tudo" : x.mode === "qty" ? `${x.amount} cotas` : brl(x.amount ?? 0)})`).join(", ") || "nenhuma"} · boletas: ${(params.buys ?? []).map((b) => `${b.ticker} ${b.mode === "qty" ? `${b.amount} cotas` : brl(b.amount)}`).join(", ") || "nenhuma"}`,
+      `Para investir: ${brl(res.available + res.fromRebalanceSells)} · patrimônio depois ${brl(res.totalAfter)} · sobra ${brl(res.leftover)}`,
+      "",
+    ];
     for (const c of res.categories) {
       lines.push(`**${c.name}** — meta ${pct(c.target)}, hoje ${pct(res.totalBefore ? c.current / res.totalBefore : 0)} → depois ${pct(res.totalAfter ? c.final / res.totalAfter : 0)}${c.buy > 0.5 ? ` · comprar ${brl(c.buy)}` : ""}${c.sell > 0.5 ? ` · vender ${brl(c.sell)}` : ""}${c.buy <= 0.5 && c.sell <= 0.5 ? ` · ${STATUS[c.status]}` : ""}`);
       for (const a of c.assets.filter((x) => x.buy > 0.5 || x.sell > 0.5)) {
